@@ -1,0 +1,30 @@
+name: Build Windows (portadas HQ)
+
+# Compila ytm-rs.exe (Windows x64) con el cambio de portadas animadas en máxima calidad
+# y lo deja como artefacto descargable en la pestaña Actions.
+# Se ejecuta a mano (Run workflow) o al cambiar algo en src/.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["src/**", "Cargo.toml", "Cargo.lock"]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ytm-rs-hq
+          path: target/release/ytm-rs.exe
+          if-no-files-found: error
