@@ -295,13 +295,12 @@ fn variants(master: &str) -> Vec<Variant> {
     out
 }
 
-/// The H.264 rendition for a cover `side` px across: the smallest at least that big,
-/// else the biggest, at the best quality that size comes in. Decoding cost goes mostly
-/// with size, and the cover shows no more.
-fn pick(variants: &[Variant], side: u32) -> Option<&Variant> {
-    let avc = variants.iter().filter(|v| v.h264);
-    let fits = avc.clone().filter(|v| v.side >= side).min_by_key(|v| (v.side, std::cmp::Reverse(v.bandwidth)));
-    fits.or_else(|| avc.max_by_key(|v| (v.side, v.bandwidth)))
+/// The best H.264 rendition on offer: the biggest, at the highest bitrate that size comes
+/// in, whatever the cover's size on screen. The smaller ones Apple offers are starved of
+/// bitrate (about 0.5 Mbps at 456 px) and look soft and blocky, even scaled down; the
+/// biggest is scaled down to the cover's size when decoded.
+fn pick(variants: &[Variant]) -> Option<&Variant> {
+    variants.iter().filter(|v| v.h264).max_by_key(|v| (v.side, v.bandwidth))
 }
 
 /// A media playlist's init segment and media files. Apple's give every segment as a byte
@@ -333,11 +332,13 @@ fn head_len(file: &[u8]) -> usize {
 }
 
 /// The last clip loaded: an album's songs often share one, and it needn't be fetched again.
-static LAST: Mutex<Option<(String, u32, Arc<Clip>)>> = Mutex::new(None);
+/// The rendition doesn't depend on the cover's size, so a resize doesn't fetch it again either.
+static LAST: Mutex<Option<(String, Arc<Clip>)>> = Mutex::new(None);
 
-/// Fetches the clip at `url` (an HLS playlist), in the rendition for `side` px.
+/// Fetches the clip at `url` (an HLS playlist), in its best H.264 rendition. `side` (the
+/// cover's size in px) is only logged: the frames are scaled to it when decoded.
 pub async fn load(http: &reqwest::Client, url: &str, side: u32) -> anyhow::Result<Arc<Clip>> {
-    if let Some((_, _, clip)) = LAST.lock().unwrap().as_ref().filter(|(u, s, _)| u == url && *s == side) {
+    if let Some((_, clip)) = LAST.lock().unwrap().as_ref().filter(|(u, _)| u == url) {
         return Ok(clip.clone());
     }
     let base = url::Url::parse(url)?;
@@ -347,8 +348,8 @@ pub async fn load(http: &reqwest::Client, url: &str, side: u32) -> anyhow::Resul
     let mut playlist = text(base.clone()).await?;
     let all = variants(&playlist);
     if !all.is_empty() {
-        let v = pick(&all, side).ok_or_else(|| anyhow::anyhow!("no H.264 rendition"))?;
-        log::info!("animated cover: {}px rendition of {} for {side}px", v.side, all.len());
+        let v = pick(&all).ok_or_else(|| anyhow::anyhow!("no H.264 rendition"))?;
+        log::info!("animated cover: {}px rendition at {} kbps of {} for {side}px", v.side, v.bandwidth / 1000, all.len());
         playlist_url = base.join(&v.uri)?;
         playlist = text(playlist_url.clone()).await?;
     }
@@ -364,7 +365,7 @@ pub async fn load(http: &reqwest::Client, url: &str, side: u32) -> anyhow::Resul
     };
     log::info!("animated cover: {} file(s), {} KB", files.len(), out.iter().map(Vec::len).sum::<usize>() / 1024);
     let clip = Arc::new(Clip { init, segments: out });
-    *LAST.lock().unwrap() = Some((url.to_owned(), side, clip.clone()));
+    *LAST.lock().unwrap() = Some((url.to_owned(), clip.clone()));
     Ok(clip)
 }
 
@@ -450,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rendition_is_the_smallest_h264_that_fills_the_cover() {
+    fn the_rendition_is_the_best_h264_on_offer() {
         let master = "#EXTM3U\n\
             #EXT-X-STREAM-INF:BANDWIDTH=900000,CODECS=\"hvc1.2.4.L123.B0\",RESOLUTION=1080x1080\nhevc.m3u8\n\
             #EXT-X-STREAM-INF:BANDWIDTH=4000000,CODECS=\"avc1.640028\",RESOLUTION=1080x1080\nh1080.m3u8\n\
@@ -459,17 +460,17 @@ mod tests {
         let v = variants(master);
         assert_eq!(v.len(), 4);
         assert!(!v[0].h264);
-        assert_eq!(pick(&v, 600).unwrap().uri, "h720.m3u8");
-        assert_eq!(pick(&v, 400).unwrap().uri, "h480.m3u8");
+        // The biggest H.264, not the HEVC, whatever the cover's size.
+        assert_eq!(pick(&v).unwrap().uri, "h1080.m3u8");
         // Apple has several bitrates of one size: the best of them.
         let ladder = variants("#EXT-X-STREAM-INF:BANDWIDTH=937000,CODECS=\"avc1.640020\",RESOLUTION=486x486
 lo.m3u8
 #EXT-X-STREAM-INF:BANDWIDTH=1819000,CODECS=\"avc1.640020\",RESOLUTION=486x486
 hi.m3u8
 ");
-        assert_eq!(pick(&ladder, 470).unwrap().uri, "hi.m3u8");
-        // Bigger than any: the biggest H.264, not the HEVC.
-        assert_eq!(pick(&v, 2000).unwrap().uri, "h1080.m3u8");
+        assert_eq!(pick(&ladder).unwrap().uri, "hi.m3u8");
+        // Only HEVC: nothing this decoder can play.
+        assert!(pick(&variants("#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS=\"hvc1.2.4.L123.B0\",RESOLUTION=1080x1080\nhevc.m3u8\n")).is_none());
     }
 
     #[test]
